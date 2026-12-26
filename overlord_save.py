@@ -14,15 +14,26 @@ def require(ok, message):
         raise ValueError(message)
 
 def rebuild(s, records):
-    h = bytearray(s[:76])
-    struct.pack_into('<I', h, 56, len(records)-8)
-    delta = 8*(len(records)-8-U(s,56))+sum(map(len,records))-(len(s)-(76+U(s,56)*8))
+    # Offsets below 256 use byte pairs, later entries use uint32 pairs.
+    compact = bytearray()
+    wide = bytearray()
+    off = 0
+    for i, record in enumerate(records):
+        if off < 256:
+            compact.extend((i, off))
+        else:
+            wide += P(i) + P(off)
+        off += len(record)
+    k = len(compact) // 2
+    require(0 < k < 128, 'Unsupported compact table size')
+    h = bytearray(s[:60])
+    h[55] = 0x80 | k
+    struct.pack_into('<I', h, 56, len(wide)//8)
+    body = compact + wide + b''.join(records)
+    delta = len(h) + len(body) - len(s)
     for pos in (27,35,43,51):
         struct.pack_into('<I',h,pos,U(h,pos)+delta)
-    off = sum(map(len,records[:8])); table = bytearray()
-    for i, record in enumerate(records[8:],8):
-        table += P(i)+P(off); off += len(record)
-    return bytes(h)+table+b''.join(records)
+    return bytes(h + body)
 
 def parse(blob):
     d = zlib.decompress(blob[4:])
@@ -31,14 +42,21 @@ def parse(blob):
     require(0<n<10000 and 0<m<10000 and o+8*m<=len(d), 'Unknown outer table')
     a=U(d,o+12)+base; b=U(d,o+20)+base
     require(0<a<b<len(d)-16, 'Invalid section offsets')
-    s=d[a:b]; N=U(s,56); end=76+N*8
-    require(end<=len(s), 'Invalid record table')
-    pairs=list(struct.iter_unpack('<II',s[76:end]))
-    require(all(i==j for j,(i,v) in enumerate(pairs,8)), 'Unknown record IDs')
-    offs=[i*32 for i in range(8)]+[v for i,v in pairs]+[len(s)-end]
+    s=d[a:b]
+    counts=struct.unpack_from('<4I',d,b)
+    N=U(s,56)
+    k=sum(counts)-N
+    require(0 < k < 128 and s[55] == 0x80 | k, 'Invalid compact record count')
+    split=60+2*k
+    end=split+8*N
+    require(end<len(s), 'Invalid record table')
+    pairs=list(struct.iter_unpack('<BB',s[60:split]))
+    pairs.extend(struct.iter_unpack('<II',s[split:end]))
+    require(all(i==j for j,(i,v) in enumerate(pairs)), 'Unknown record IDs')
+    offs=[v for i,v in pairs]+[len(s)-end]
+    require(offs[0]==0, 'Invalid first offset')
     require(all(x<y for x,y in zip(offs,offs[1:])), 'Invalid record offsets')
     r=[s[end+x:end+y] for x,y in zip(offs,offs[1:])]
-    counts=struct.unpack_from('<4I',d,b)
     require(sum(counts)==len(r) and rebuild(s,r)==s, 'Record counts/layout mismatch')
     return d,n,o,m,base,a,b,s,r,counts
 
@@ -88,3 +106,4 @@ def main():
         print('New:',dict(zip(COLORS,parse(result)[-1]))); print('Saved:',output)
     except (ValueError,OSError,struct.error,zlib.error) as e: p.exit(1,f'Error: {e}\n')
 if __name__=='__main__': main()
+
